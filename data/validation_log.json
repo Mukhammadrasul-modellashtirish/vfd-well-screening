@@ -1,0 +1,58 @@
+{
+ "validation_steps": [
+  {
+   "step": "Rows in the audit table",
+   "removed": 116,
+   "remaining": null
+  },
+  {
+   "step": "Exact duplicate rows removed",
+   "removed": 55,
+   "remaining": 61
+  },
+  {
+   "step": "Same well, name differs only in spacing",
+   "removed": 3,
+   "remaining": 58
+  },
+  {
+   "step": "No nameplate entry (after fuzzy matching)",
+   "removed": 11,
+   "remaining": 47
+  },
+  {
+   "step": "Ambiguous nameplate (two ratings for one name)",
+   "removed": 2,
+   "remaining": 45
+  },
+  {
+   "step": "Zero annual consumption",
+   "removed": 2,
+   "remaining": 43
+  },
+  {
+   "step": "Monthly energy above nameplate limit",
+   "removed": 10,
+   "remaining": 33
+  }
+ ],
+ "wells_retained": 33,
+ "energy_retained_kWh": 209810.0,
+ "wells_above_nameplate_limit": 10,
+ "energy_above_limit_kWh": 343347.0,
+ "max_monthly_duty_factor_of_excluded": [
+  1.18,
+  1.22,
+  1.26,
+  1.44,
+  1.82,
+  1.95,
+  2.43,
+  2.72,
+  3.4,
+  4.8
+ ],
+ "unmatched_names": 11,
+ "ambiguous_names": 2,
+ "note": "Settlement names are withheld; the utility holds the name list."
+}
