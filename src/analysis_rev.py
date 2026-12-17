@@ -20,6 +20,9 @@ MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 
 HOURS = np.array([31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]) * 24.0     # 2024
 TARIFF, DRIVE_COST = 900.0, 10e6                                            # UZS/kWh, UZS per drive (audit)
 N_GRID = np.linspace(0.5, 1.0, 101)
+import os
+MFR = os.environ.get('MFR_LIMITS') == '1'          # manufacturer limits for ETsV with a drive: >= 45 Hz and flow >= 80 % of nominal
+if MFR: N_GRID = np.linspace(0.9, 1.0, 21)
 
 def norm(s):                       # spacing / case / punctuation insensitive
     s = unicodedata.normalize('NFKD', str(s)).lower()
@@ -98,7 +101,8 @@ m['peak_to_mean'] = E.max(1) / E.mean(1)
 pp = pd.read_csv(PASS, sep=';', dtype=str)
 c = pp.columns
 pas = pd.DataFrame({'name': pp[c[1]], 'hs': pd.to_numeric(pp[c[2]], errors='coerce'), 'hd': pd.to_numeric(pp[c[3]], errors='coerce'),
-                    'Qt': pd.to_numeric(pp[c[4]], errors='coerce'), 'pump': pp[c[13]].fillna('')})
+                    'Qt': pd.to_numeric(pp[c[4]], errors='coerce'), 'pump': pp[c[13]].fillna(''),
+                    'zp': pd.to_numeric(pp[c[14]], errors='coerce')})
 pas = pas[(pas.hd > pas.hs) & (pas.hd - pas.hs < 100)]                       # drop the passport with the digit error
 mm = pas.pump.str.extract(r'(\d+)-(\d+)-(\d+)')
 pas['Qn'] = pd.to_numeric(mm[1], errors='coerce') / 3.6
@@ -108,7 +112,9 @@ pas['sk'] = pas.name.map(skey)
 pas = pas.drop_duplicates(['hs', 'hd', 'Qt', 'pump'])
 modal = pas[pas.equipped].pump.mode()[0]
 mQn, mHn = pas.loc[pas.pump == modal, ['Qn', 'Hn']].iloc[0]
-eq_pool = pas[pas.equipped][['hs', 'hd', 'Qt', 'Qn', 'Hn']].to_numpy(float)
+COLS = ['hs', 'hd', 'Qt', 'Qn', 'Hn', 'zp']
+mZp = float(pas[pas.equipped].zp.median())
+eq_pool = pas[pas.equipped][COLS].to_numpy(float)
 skeys = sorted(set(pas.sk))
 cands, link = [], []
 for w in m.well:
@@ -118,14 +124,32 @@ for w in m.well:
         best = [s for rt, s in sc if rt >= sc[0][0] - 1e-9]
         g = pas[pas.sk.isin(best)]
         g = g[g.equipped] if g.equipped.any() else g
-        arr = g[['hs', 'hd', 'Qt', 'Qn', 'Hn']].to_numpy(float)
+        arr = g[COLS].to_numpy(float)
         arr[:, 3] = np.where(np.isnan(arr[:, 3]), mQn, arr[:, 3]); arr[:, 4] = np.where(np.isnan(arr[:, 4]), mHn, arr[:, 4])
+        arr[:, 5] = np.where(np.isnan(arr[:, 5]), mZp, arr[:, 5])
         cands.append(arr); link.append(len(arr))
     else:
         cands.append(None); link.append(0)
 m['n_passports'] = link
 
 # ======================= 3. pump-system model =======================
+# relative efficiency eta/eta* versus x = Q/Q_BEP from the ETsV6-16 catalogue curve (Livnynasos; BEP 17.5 m3/h, 71 %)
+CURVES = {
+    '6-16': (np.array([0, 2, 4, 6, 8, 10, 12, 14, 16, 17.5, 18, 20, 22]) / 17.5,
+             np.array([0, 11, 23, 35, 45, 53.5, 61, 66, 70, 71, 71, 69.5, 66.5]) / 71.0),
+    # ETsV6-10 catalogue curve (Livnynasos): BEP 10.5 m3/h, 72 %
+    '6-10': (np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10.5, 11, 12, 13, 14, 15]) / 10.5,
+             np.array([0, 11, 21.5, 32, 42, 50.5, 58, 63.5, 67.5, 70.5, 72, 72, 72, 71, 69, 66, 62]) / 72.0)}
+ETA_X, ETA_Y = CURVES['6-16']
+def set_curve(kva):
+    """5.5 kW motors belong to ETsV 6-10-110 units (manufacturer's table); other wells keep the ETsV6-16 curve."""
+    global ETA_X, ETA_Y
+    ETA_X, ETA_Y = CURVES['6-10' if abs(kva - 5.5) < 1e-6 else '6-16']
+def eta_rel(x):
+    x = np.asarray(x, float)
+    y = np.interp(x, ETA_X, ETA_Y)
+    y = np.where(x > ETA_X[-1], ETA_Y[-1] - 0.75 * (x - ETA_X[-1]), y)        # linear continuation beyond 22 m3/h
+    return np.clip(y, 0.05, 1.0)
 def curve(n, hs, hd, Qt, Qn, Hn, z, hf, cc):
     """Flow ratio q=Q/Qn, head H (m) and relative pump efficiency at speed n (vectorised).
     pump  : H = Hn[(1+c) n^2 - c q^2]
@@ -137,12 +161,35 @@ def curve(n, hs, hd, Qt, Qn, Hn, z, hf, cc):
     q = np.where(c0 < 0, (-b + np.sqrt(np.clip(disc, 0, None))) / (2 * a), 0.0)
     H = (hs + z) + b * q + hf * q**2
     x = q / n
-    eta = np.clip(2 * x - x**2, 0.05, 1.0)
+    eta = eta_rel(x)
     return q, H, eta
+
+D_RISER, DIAMS, MINOR = 0.060, (0.050, 0.065, 0.080), 1.10
+
+def hw(L, D, Q, C):
+    """Hazen-Williams head loss (m) for length L (m), diameter D (m), flow Q (m3/s), coefficient C."""
+    return 10.67 * L * Q**1.852 / (C**1.852 * D**4.87)
+
+L_HOR, L_VERT = 25.04, 28.24         # field check: steel DN50, 53.28 m from the wellhead to the tank inlet
+UD_FIX = 0.25                         # DN50 (measured); 0.75 would select DN65
+#         # typical scheme: 25 m to the tower base, then up the Rozhnovsky tower to the tank top
+P_RATIO_MAX, ETA_BEP, ETA_MOT = 1.2, 0.60, 0.85
+
+def friction(prm, C, uD):
+    """Friction head at the pump flow: riser (60 mm, length = setting depth from the passport)
+    plus delivery pipe to the tank inlet (25 m + 28.24 m, DN50 typical scheme or DN65 measured node), +10 % for fittings."""
+    Qn, zp = prm[3] / 1000.0, prm[5]
+    D = (0.050, 0.065)[min(int(uD * 2), 1)]
+    return MINOR * (hw(zp, D_RISER, Qn, C) + hw(L_HOR + L_VERT, D, Qn, C))
+
+def power_ratio(prm, z, hf, p_name):
+    """Implied electrical input at the BEP duty point divided by the nameplate power."""
+    H = shares(prm, z, hf)[3]
+    return 9.81 * prm[3] / 1000 * H / (ETA_BEP * ETA_MOT) / p_name
 
 def shares(prm, z, hf):
     """Static, drawdown and friction shares of the duty head (pump assumed at its BEP at fixed speed)."""
-    hs, hd, Qt, Qn, Hn = prm
+    hs, hd, Qt, Qn, Hn = prm[:5]
     dd = (hd - hs) * Qn / Qt
     Hop = hs + z + dd + hf
     return (hs + z) / Hop, dd / Hop, hf / Hop, Hop
@@ -154,12 +201,12 @@ def curve_n(n, a, b, f, cc):
     q = np.where(c0 < 0, (-b + np.sqrt(np.clip(disc, 0, None))) / (2 * (cc + f)), 0.0)
     h = a + b * q + f * q**2
     x = q / n
-    return q, h, np.clip(2 * x - x**2, 0.05, 1.0)
+    return q, h, eta_rel(x)
 
 MODE = 'bep'
 def well_saving(cf_row, prm, z, hf, cc, ed):
     """Energy-weighted saving of one well over its months, plus effective static share."""
-    hs, hd, Qt, Qn, Hn = prm
+    hs, hd, Qt, Qn, Hn = prm[:5]
     if MODE == 'bep':
         a, b, f, Hop = shares(prm, z, hf)
         q0, spec0 = 1.0, 1.0
@@ -174,6 +221,7 @@ def well_saving(cf_row, prm, z, hf, cc, ed):
         se = (hs + z) / H0
     spec = H / (et * (1 - 0.03 * (1 - N_GRID)) * ed)
     need = np.clip(cf_row, 0, 1)[:, None] * q0
+    if MFR: need = np.maximum(need, 0.8 * q0)
     s_m = np.where(q[None, :] >= need, spec[None, :], np.inf).min(1)
     w = cf_row * HOURS
     ok = w > 0
@@ -187,56 +235,87 @@ def pick(u, i, arr):
 def params_for(i, u):
     return pick(u, i, cands[i]) if cands[i] is not None else pick(u, i, eq_pool)
 
-def fleet_eval(x):
-    """x = (z, hf, c, eta_d, u) -> fleet saving, per-well savings, s_eff, q0."""
-    z, hf, cc, ed, u = x
-    out = np.array([well_saving(cfm[i], params_for(i, u), z, hf, cc, ed) for i in range(len(m))])
-    w = m.total.to_numpy(float)
-    ok = np.isfinite(out[:, 0])
-    return (out[ok, 0] * w[ok]).sum() / w[ok].sum(), out
+FILTER = True
+def fleet_eval(x, mask=None):
+    """x = (z, C_HW, u_D, c, eta_d, u) -> fleet saving, per-well [saving, s_eff, q0, h_f, power ratio].
+    Draws whose implied input power exceeds P_RATIO_MAX x nameplate are inconsistent with the metered wells and dropped."""
+    z, C, cc, ed, u = x; uD = UD_FIX
+    rows = []
+    for i in range(len(m)):
+        prm = params_for(i, u); hf = friction(prm, C, uD); set_curve(m.pump_kva[i])
+        r = power_ratio(prm, z, hf, m.pump_kva[i])
+        s_ = list(well_saving(cfm[i], prm, z, hf, cc, ed))
+        if FILTER and r > P_RATIO_MAX:
+            s_[0] = np.nan
+        rows.append(s_ + [hf, r])
+    out = np.array(rows)
+    w = m.total.to_numpy(float).copy()
+    ok = np.isfinite(out[:, 0]) & (mask if mask is not None else True)
+    return ((out[ok, 0] * w[ok]).sum() / w[ok].sum() if ok.any() else np.nan), out
 
-BOUNDS = np.array([[20, 30], [2, 15], [0.3, 0.9], [0.95, 0.98], [0, 1]], float)
-NAMES = ['delivery head z', 'friction head h_f', 'pump curve c', 'drive efficiency', 'passport choice']
+BOUNDS = np.array([[28.24, 30.24], [80, 130], [0.2, 0.9], [0.95, 0.98], [0, 1]], float)   # c: catalogue ETsV 6-16-110 gives 0.25
+NAMES = ['delivery head z', 'Hazen-Williams C', 'pump curve c', 'drive efficiency', 'passport choice']
+K = len(NAMES)
+sample = lambda n: BOUNDS[:, 0] + rng.random((n, K)) * (BOUNDS[:, 1] - BOUNDS[:, 0])
 
 # Monte Carlo
 NMC = 2000
-X = BOUNDS[:, 0] + rng.random((NMC, 5)) * (BOUNDS[:, 1] - BOUNDS[:, 0])
+X = sample(NMC)
 res = [fleet_eval(x) for x in X]
 fleet = np.array([r_[0] for r_ in res])
 W = np.stack([r_[1][:, 0] for r_ in res], 1)
 SE = np.stack([r_[1][:, 1] for r_ in res], 1)
 Q0 = np.stack([r_[1][:, 2] for r_ in res], 1)
+HF = np.stack([r_[1][:, 3] for r_ in res], 1)
+PR = np.stack([r_[1][:, 4] for r_ in res], 1)
+consistent_share = float((PR <= P_RATIO_MAX).mean())
+FILTER = False
+fleet_nofilter = np.array([fleet_eval(x)[0] for x in X[:600]])
+FILTER = True
 m['sav_p05'], m['sav_p50'], m['sav_p95'] = np.nanpercentile(W, [5, 50, 95], axis=1)
 m['s_p05'], m['s_p50'], m['s_p95'] = np.nanpercentile(SE, [5, 50, 95], axis=1)
 m['q0_p50'] = np.nanpercentile(Q0, 50, axis=1)
 infeasible_share = float(np.isnan(W).mean())
+linked_mask = (m.n_passports > 0).to_numpy()
+fleet_linked = np.array([fleet_eval(x, linked_mask)[0] for x in X[:600]])
+fleet_unlinked = np.array([fleet_eval(x, ~linked_mask)[0] for x in X[:600]])
 
-# Sobol (Saltelli 2010 / Jansen estimators)
-NS = 512
-A = BOUNDS[:, 0] + rng.random((NS, 5)) * (BOUNDS[:, 1] - BOUNDS[:, 0])
-B = BOUNDS[:, 0] + rng.random((NS, 5)) * (BOUNDS[:, 1] - BOUNDS[:, 0])
-fA = np.array([fleet_eval(x)[0] for x in A]); fB = np.array([fleet_eval(x)[0] for x in B])
-V = np.var(np.r_[fA, fB], ddof=1)
-S1, ST = {}, {}
-for k in range(5):
-    ABk = A.copy(); ABk[:, k] = B[:, k]
-    fAB = np.array([fleet_eval(x)[0] for x in ABk])
-    S1[NAMES[k]] = float(np.mean(fB * (fAB - fA)) / V)
-    ST[NAMES[k]] = float(0.5 * np.mean((fA - fAB) ** 2) / V)
+# Sobol (Saltelli 2010 / Jansen estimators), convergence N = 256 vs 512, bootstrap CI at N = 512
+def sobol(NS):
+    A, B = sample(NS), sample(NS)
+    fA = np.array([fleet_eval(x)[0] for x in A]); fB = np.array([fleet_eval(x)[0] for x in B])
+    fAB = []
+    for k in range(K):
+        ABk = A.copy(); ABk[:, k] = B[:, k]
+        fAB.append(np.array([fleet_eval(x)[0] for x in ABk]))
+    return fA, fB, fAB
+def indices(fA, fB, fAB, idx=None):
+    idx = np.arange(len(fA)) if idx is None else idx
+    a, b = fA[idx], fB[idx]; V = np.var(np.r_[a, b], ddof=1)
+    return ([float(np.mean(b * (f[idx] - a)) / V) for f in fAB], [float(0.5 * np.mean((a - f[idx]) ** 2) / V) for f in fAB])
+fA, fB, fAB = sobol(512)
+s1, st = indices(fA, fB, fAB)
+S1, ST = dict(zip(NAMES, s1)), dict(zip(NAMES, st))
+boot = [indices(fA, fB, fAB, rng.integers(0, 512, 512)) for _ in range(300)]
+ST_CI = {n: [float(np.percentile([b[1][k] for b in boot], q)) for q in (2.5, 97.5)] for k, n in enumerate(NAMES)}
+S1_CI = {n: [float(np.percentile([b[0][k] for b in boot], q)) for q in (2.5, 97.5)] for k, n in enumerate(NAMES)}
+gA, gB, gAB = sobol(256)
+ST_256 = dict(zip(NAMES, indices(gA, gB, gAB)[1]))
 
 # scenario: pump models recorded in the passports taken at face value (dimensional operating point)
 MODE = 'passport_pump'
+FILTER = False
 NSC = 400
-Xs = BOUNDS[:, 0] + rng.random((NSC, 5)) * (BOUNDS[:, 1] - BOUNDS[:, 0])
+Xs = sample(NSC)
 rs = [fleet_eval(x) for x in Xs]
 fleet_pp = np.array([r_[0] for r_ in rs])
 Q0pp = np.stack([r_[1][:, 2] for r_ in rs], 1)
 # implied electrical input at the fixed-speed operating point (BEP efficiency 0.65, motor 0.85)
 pin = []
 for j, x in enumerate(Xs[:100]):
-    z, hf, cc, ed, u = x
+    z, C, cc, ed, u = x; uD = UD_FIX
     for i in range(len(m)):
-        hs, hd, Qt, Qn, Hn = params_for(i, u)
+        prm = params_for(i, u); hs, hd, Qt, Qn, Hn = prm[:5]; hf = friction(prm, C, uD); set_curve(m.pump_kva[i])
         q0, H0, e0 = curve(1.0, hs, hd, Qt, Qn, Hn, z, hf, cc)
         if q0 > 0:
             pin.append(9.81 * q0 * Qn / 1000 * H0 / (0.65 * e0 * 0.85) / m.pump_kva[i])
@@ -245,6 +324,7 @@ scenario_pp = dict(fleet_p05_p50_p95=[float(v) for v in np.nanpercentile(fleet_p
                    q0_median=float(np.nanmedian(Q0pp)), power_ratio_median=float(np.median(pin)),
                    power_ratio_share_gt_1=float((pin > 1).mean()))
 MODE = 'bep'
+FILTER = True
 
 # economics: scenario table
 codes = [f'W{i:02d}' for i in range(1, len(m) + 1)]
@@ -258,7 +338,11 @@ def scen(sel, col):
 allw = np.ones(len(m), bool)
 cand95 = (m.pb95 < 5).to_numpy()
 cand50 = (m.pb50 < 5).to_numpy()
-econ = {'all_p50': scen(allw, 'sav_p50'), 'all_p95': scen(allw, 'sav_p95'),
+E_tot = float(m.total.sum())
+econ_fleet = {f'p{q}': dict(saving=float(np.nanpercentile(fleet, q)), kwh=float(np.nanpercentile(fleet, q) * E_tot),
+                            payback=float(len(m) * DRIVE_COST / max(np.nanpercentile(fleet, q) * E_tot * TARIFF, 1e-9)))
+              for q in (5, 50, 95)}
+econ = {'fleet': econ_fleet, 'all_p50': scen(allw, 'sav_p50'), 'all_p95': scen(allw, 'sav_p95'),
         'cand95_p50': scen(cand95, 'sav_p50'), 'cand95_p95': scen(cand95, 'sav_p95'),
         'n_pb5_at_p50': int(cand50.sum()), 'n_pb5_at_p95': int(cand95.sum())}
 
@@ -267,29 +351,35 @@ econ = {'all_p50': scen(allw, 'sav_p50'), 'all_p95': scen(allw, 'sav_p95'),
 parab_check = dict(x=0.48, eta_cat=0.51, eta_parab=float(0.70 * (2 * 0.48 - 0.48**2)))
 
 # ======================= 5. daily PLC simulation =======================
-z_c, hf_c, c_c, ed_c = 25.0, 8.5, 0.6, 0.965        # central parameter values
+z_c, c_c, ed_c = 29.24, 0.6, 0.965                   # central parameter values
+C_c, uD_c = 105.0, UD_FIX                             # Hazen-Williams C, DN65 (measured node)
 GAIN, LSET, QMIN = 0.08, 3.0, 0.5
 if len(sys.argv) > 4:
     GAIN, LSET, QMIN = map(float, sys.argv[4:7])
 SIM = {}
-def simulate(strategy, prm_, days=7, dt=60.0, area=7.07, lo=1.0, hi=4.0, band=1.0, gain=GAIN, L_SET=LSET, qmin=QMIN):
+PROFILES = {'design': [.55, .45, .40, .40, .45, .70, 1.25, 1.60, 1.50, 1.20, 1.05, 1.00, 1.00, .95, .90, .95, 1.05, 1.30, 1.55, 1.73, 1.45, 1.10, .85, .65],
+            'flat': [1.0] * 24,
+            'two peaks': [.3, .3, .3, .3, .4, 1.0, 2.2, 2.2, 1.4, .8, .7, .7, .7, .7, .7, .8, 1.0, 1.6, 2.2, 2.2, 1.4, .8, .5, .4]}
+def simulate(strategy, prm_, days=7, dt=60.0, area=7.07, lo=1.0, hi=4.0, band=1.0, gain=GAIN, L_SET=LSET, qmin=QMIN, profile='design', vol=1.0):
     """Tank of 30 m3 (3.0 m diameter); fixed speed: level switch lo/hi;
     VFD rule: speed from the look-up table (minimum specific energy that still meets the daily volume),
     stop at hi, restart at hi-band, full speed below lo."""
-    a, b, f, Hop = shares(prm_, z_c, hf_c)
+    a, b, f, Hop = shares(prm_, z_c, friction(prm_, C_c, uD_c))
     Qn = prm_[3]
     Qfix = Qn / 1000 * 3600                                                # m3/h at fixed speed (BEP)
-    Vday = float(np.mean(cfm[0])) * Qfix * 24                              # metered mean daily volume
-    prof = np.array([.55, .45, .40, .40, .45, .70, 1.25, 1.60, 1.50, 1.20, 1.05, 1.00,
-                     1.00, .95, .90, .95, 1.05, 1.30, 1.55, 1.73, 1.45, 1.10, .85, .65])
+    act = cfm[0][cfm[0] > 0]
+    Vday = vol * float(np.mean(act)) * Qfix * 24                           # mean daily volume of the months in service
+    prof = np.array(PROFILES[profile], float)
     prof = prof / prof.mean()
     t = np.arange(0, days * 24, dt / 3600)
     lvl, on = 2.5, False
+    L0 = lvl
     L, S, N, Pw = [], 0, [], 0.0
+    Vin = Vdem = Vunmet = 0.0
     q, H, et = curve_n(N_GRID, a, b, f, c_c)
     spec = H / (et * (1 - 0.03 * (1 - N_GRID)) * ed_c)
     target = Vday / 24.0                                                   # m3/h mean
-    feas = q * Qfix >= 1.2 * target                                        # 20 % reserve for the peak hours
+    feas = (q * Qfix >= 1.2 * target) & ((q >= 0.8 * q[-1]) if MFR else True)                                       # 20 % reserve for the peak hours
     n_best = N_GRID[np.argmin(np.where(feas, spec, np.inf))]
     n_min = N_GRID[np.argmax(q * Qfix >= qmin * target)]                 # lowest useful speed
     for th in t:
@@ -312,27 +402,49 @@ def simulate(strategy, prm_, days=7, dt=60.0, area=7.07, lo=1.0, hi=4.0, band=1.
             Qin, pw = 0.0, 0.0
         if n_now > 0 and (not N or N[-1] == 0):
             S += 1
-        lvl = min(max(lvl + (Qin - dem) * dt / 3600 / area, 0.0), 4.24)
+        new = lvl + (Qin - dem) * dt / 3600 / area
+        if new < 0:
+            Vunmet += -new * area; new = 0.0
+        lvl = min(new, 4.24)
+        Vin += Qin * dt / 3600; Vdem += dem * dt / 3600
         Pw += pw * dt / 3600
         L.append(lvl); N.append(n_now)
-    vol = target * days * 24
+    vol = Vin
+    dS = (lvl - L0) * area
     return dict(t=t, L=np.array(L), N=np.array(N), kwh_per_m3=Pw / vol, starts_per_day=S / days, min_level=float(np.min(L)),
-                n_best=float(n_best), Vday=Vday)
+                n_best=float(n_best), Vday=Vday, V_in=float(Vin), V_demand=float(Vdem), V_unmet=float(Vunmet),
+                storage_start=float(L0 * area), storage_end=float(lvl * area),
+                balance_error=float(Vin - (Vdem - Vunmet) - dS), runtime_h_per_day=float(np.mean(np.array(N) > 0) * 24))
 i_hi = int(m.sav_p50.idxmax())                                     # well with the highest median saving
 sim_sum = {}
 for tag, i_w in (('W01', 0), (m.code[i_hi] if 'code' in m else f'W{i_hi+1:02d}', i_hi)):
-    prm_w = params_for(i_w, 0.5)
+    prm_w = params_for(i_w, 0.5); set_curve(m.pump_kva[i_w])
     cf_keep = cfm[0].copy(); cfm[0] = cfm[i_w]                     # simulate() uses the duty of row 0
     SIM[f'{tag}_fixed'] = simulate('fixed', prm_w)
     SIM[f'{tag}_vfdE'] = simulate('vfd', prm_w, gain=0.08, L_SET=3.0)     # energy priority
     SIM[f'{tag}_vfdS'] = simulate('vfd', prm_w, gain=0.15, L_SET=3.0)     # start priority
     cfm[0] = cf_keep
-    a_, b_, f_, H_ = shares(prm_w, z_c, hf_c)
-    sim_sum[tag] = {st: {kk: SIM[f'{tag}_{st}'][kk] for kk in ('kwh_per_m3', 'starts_per_day', 'min_level', 'n_best', 'Vday')} for st in ('fixed', 'vfdE', 'vfdS')}
+    a_, b_, f_, H_ = shares(prm_w, z_c, friction(prm_w, C_c, uD_c))
+    sim_sum[tag] = {st: {kk: SIM[f'{tag}_{st}'][kk] for kk in ('kwh_per_m3', 'starts_per_day', 'min_level', 'n_best', 'Vday', 'V_in',
+                                                           'V_demand', 'V_unmet', 'storage_start', 'storage_end', 'balance_error',
+                                                           'runtime_h_per_day')} for st in ('fixed', 'vfdE', 'vfdS')}
     for st in ('vfdE', 'vfdS'):
         sim_sum[tag][f'saving_{st}'] = 1 - SIM[f'{tag}_{st}']['kwh_per_m3'] / SIM[f'{tag}_fixed']['kwh_per_m3']
     sim_sum[tag]['s'] = float(a_)
 sim_sum['high_well'] = f'W{i_hi+1:02d}'
+# controller under varying demand (best-ranked well)
+variants = {}
+cf_keep = cfm[0].copy(); cfm[0] = cfm[i_hi]; prm_w = params_for(i_hi, 0.5); set_curve(m.pump_kva[i_hi])
+for prof_ in PROFILES:
+    for vol_ in (0.75, 1.0, 1.25):
+        r0 = simulate('fixed', prm_w, profile=prof_, vol=vol_)
+        rE = simulate('vfd', prm_w, gain=0.08, L_SET=3.0, profile=prof_, vol=vol_)
+        rS = simulate('vfd', prm_w, gain=0.15, L_SET=3.0, profile=prof_, vol=vol_)
+        variants[f'{prof_}|{vol_}'] = dict(saving_E=1 - rE['kwh_per_m3'] / r0['kwh_per_m3'], saving_S=1 - rS['kwh_per_m3'] / r0['kwh_per_m3'],
+                                           starts_fixed=r0['starts_per_day'], starts_E=rE['starts_per_day'], starts_S=rS['starts_per_day'],
+                                           unmet=max(r0['V_unmet'], rE['V_unmet'], rS['V_unmet']), min_level=min(r0['min_level'], rE['min_level'], rS['min_level']))
+cfm[0] = cf_keep
+sim_sum['variants'] = variants
 
 # ======================= outputs =======================
 import os
@@ -340,6 +452,17 @@ os.makedirs(f'{OUT}/data', exist_ok=True)
 m[['code', 'well']].to_csv(f'{OUT}/data/well_codes_PRIVATE.csv', index=False)
 pub = m[['code', 'pump_kva'] + MONTHS + ['total']].rename(columns={'pump_kva': 'nameplate_kW', 'total': 'annual_kWh'})
 pub.to_csv(f'{OUT}/data/wells_monthly_2024_anonymised.csv', index=False)
+# anonymised model inputs (passport-derived hydraulics, no names): candidate boreholes per well and the equipped pool
+rows_in = []
+for i in range(len(m)):
+    arr = cands[i] if cands[i] is not None else None
+    if arr is None:
+        rows_in.append(dict(code=m.code[i], linked=0, candidate=0, hs='', hd='', Q_test='', Qn='', Hn='', setting_depth=''))
+    else:
+        for j, r_ in enumerate(arr):
+            rows_in.append(dict(code=m.code[i], linked=1, candidate=j + 1, hs=r_[0], hd=r_[1], Q_test=r_[2], Qn=round(r_[3], 3), Hn=r_[4], setting_depth=r_[5]))
+pd.DataFrame(rows_in).to_csv(f'{OUT}/data/model_inputs_linked_wells.csv', index=False)
+pd.DataFrame(eq_pool, columns=['hs', 'hd', 'Q_test', 'Qn', 'Hn', 'setting_depth']).round(3).to_csv(f'{OUT}/data/passport_pool_equipped.csv', index=False)
 m.drop(columns=['n', 'k']).to_csv(f'{OUT}/data/well_metrics_PRIVATE.csv', index=False)
 np.save(f'{OUT}/data/fleet.npy', fleet)
 np.savez(f'{OUT}/data/sim.npz', **{f'{k}_{kk}': SIM[k][kk] for k in SIM for kk in ('t', 'L', 'N')})
@@ -353,8 +476,13 @@ summary = dict(
     linked=int((m.n_passports > 0).sum()), passports_per_link_median=float(m.n_passports[m.n_passports > 0].median()),
     modal_pump=modal, s_eff_median=float(np.nanmedian(SE)), s_eff_q=[float(x) for x in np.nanpercentile(SE, [5, 25, 75, 95])],
     q0_median=float(np.nanmedian(Q0)), q0_share_gt_1_2=float(np.nanmean(Q0 > 1.2)), infeasible_share=infeasible_share,
-    fleet_p05_p50_p95=[float(x) for x in np.percentile(fleet, [5, 50, 95])], prob_negative=float((fleet < 0).mean()),
-    S1=S1, ST=ST, econ=econ, scenario_passport_pump=scenario_pp, parab_check=parab_check, sim=sim_sum,
+    fleet_p05_p50_p95=[float(x) for x in np.nanpercentile(fleet, [5, 50, 95])], prob_negative=float((fleet < 0).mean()),
+    S1=S1, ST=ST, S1_CI=S1_CI, ST_CI=ST_CI, ST_256=ST_256,
+    fleet_linked=[float(x) for x in np.nanpercentile(fleet_linked, [5, 50, 95])],
+    fleet_unlinked=[float(x) for x in np.nanpercentile(fleet_unlinked, [5, 50, 95])],
+    hf_q=[float(x) for x in np.nanpercentile(HF, [5, 50, 95])], consistent_share=consistent_share,
+    power_ratio_q=[float(x) for x in np.percentile(PR, [5, 50, 95])],
+    fleet_nofilter=[float(x) for x in np.nanpercentile(fleet_nofilter, [5, 50, 95])], econ=econ, scenario_passport_pump=scenario_pp, parab_check=parab_check, sim=sim_sum,
 )
 json.dump(summary, open(f'{OUT}/data/summary.json', 'w', encoding='utf-8'), indent=1, default=str, ensure_ascii=False)
 print(json.dumps(summary, indent=1, default=str, ensure_ascii=False))

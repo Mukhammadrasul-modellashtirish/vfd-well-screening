@@ -54,7 +54,7 @@ ax[0].hist(fleet * 100, bins=35, color=BLUE, edgecolor='white', lw=.3)
 for p in np.percentile(fleet, [5, 50, 95]):
     ax[0].axvline(p * 100, c=GREY, lw=.6, ls=':')
 ax[0].set_xlabel('Fleet saving, %'); ax[0].set_ylabel('Monte Carlo draws'); ax[0].set_title('(a)', loc='left', fontsize=8)
-lab = {'delivery head z': 'z', 'friction head h_f': 'h$_f$', 'pump curve c': 'c', 'drive efficiency': 'η$_d$', 'passport choice': 'pass.'}
+lab = {'delivery head z': 'z', 'Hazen-Williams C': 'C', 'delivery pipe length': 'L', 'delivery pipe diameter': 'D', 'pump curve c': 'c', 'drive efficiency': 'η$_d$', 'passport choice': 'pass.'}
 keys = list(S['ST'].keys())
 y = np.arange(len(keys))
 ax[1].barh(y + .18, [max(S['S1'][k], 0) for k in keys], height=.34, color=BLUE, label='first order')
@@ -67,7 +67,7 @@ fig.tight_layout(); fig.savefig(f'{F}/fig3_mc_sobol.png'); plt.close(fig)
 # Fig 4 daily simulation, high-saving well, 48 h
 tag = S['sim']['high_well']
 t = sim[f'{tag}_fixed_t']; sel = t < 48
-fig, ax = plt.subplots(2, 1, figsize=(8 * cm, 7.6 * cm), sharex=True)
+fig, ax = plt.subplots(2, 1, figsize=(8 * cm, 6.0 * cm), sharex=True)
 style(ax[0]); style(ax[1])
 for k, c, l in (('fixed', GREY, 'fixed speed, level switch'), ('vfdE', BLUE, 'VFD, energy priority'), ('vfdS', ORANGE, 'VFD, start priority')):
     ax[0].plot(t[sel], sim[f'{tag}_{k}_L'][sel], c=c, lw=.9, label=l)
