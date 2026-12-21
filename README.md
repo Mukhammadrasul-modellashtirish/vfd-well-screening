@@ -1,7 +1,7 @@
 # VFD Retrofit Screening for Groundwater Wells
 
 Code and anonymised data for the paper *"Computational Screening of Variable Frequency Drive Retrofits Using Metered
-Groundwater Pumping Data and Monte Carlo Analysis"* (ICAIIT 2026, Vol. 15(2), paper 21, round-4 revision, release v1.4.0).
+Groundwater Pumping Data and Monte Carlo Analysis"* (ICAIIT 2026, Vol. 15(2), paper 21, round-4 revision, release v1.4.1).
 
 Tables 2 and 3 and Figures 1-4 are regenerated from the files in this repository only; no confidential file is needed.
 
@@ -12,6 +12,7 @@ pip install -r requirements.txt
 python code_r4/analysis_r4.py data results 4000 8192     # Monte Carlo, Sobol indices, economics (about half an hour)
 python code_r4/controller_r4.py data results             # seven-day controller simulation of W09
 python code_r4/figures_r4.py data results                # Figures 1-4
+python code_r4/checks_r4.py data results                 # other 5.5 kW units, independent wells, share of full operation
 ```
 
 For a quick test use `python code_r4/analysis_r4.py data test 200 64`. The random seed is 2026.
@@ -24,6 +25,7 @@ For a quick test use `python code_r4/analysis_r4.py data test 200 64`. The rando
 | `code_r4/analysis_r4.py` | Fleet and per-well savings, network-fed case, Sobol indices, payback |
 | `code_r4/controller_r4.py` | Tank-level controller with and without the manufacturer's limits |
 | `code_r4/figures_r4.py` | Figures 1-4 |
+| `code_r4/checks_r4.py` | Sensitivity to other 5.5 kW catalogue units and to independent wells; share of well-months at full operation |
 | `data/wells_monthly_2024_anonymised.csv` | Monthly kWh in 2024 and nameplate power of the 33 retained wells |
 | `data/model_inputs_linked_wells.csv` | Passport inputs of the linked wells: static and dynamic level (m), test discharge (l/s), setting depth (m) |
 | `data/passport_pool_equipped.csv` | The same inputs for the passport population, without names |
@@ -34,7 +36,8 @@ For a quick test use `python code_r4/analysis_r4.py data test 200 64`. The rando
 ## Method in short
 
 1. Every well gets one complete catalogue pump whose motor has the recorded rating. For 5.5 kW these are ETsV 6-10-110 and
-   ETsV 6-16-75; which one is installed is unknown and is a sampled input.
+   ETsV 6-16-75, one unit of each series that prevails in the passports; which one is installed is unknown and is a sampled input.
+   The catalogue lists further 5.5 kW units; `checks_r4.py` tests those of the same series by scaling the head curve.
 2. The duty point is the intersection of the pump curve and the system curve. A pump is eligible if its duty flow lies between
    80 % of nominal flow and the end of the published curve and its electrical input is at most 1.2 times the rating.
 3. The speed of lowest specific energy that delivers the monthly volume is chosen, within n >= 0.9 and 80 % of nominal flow
