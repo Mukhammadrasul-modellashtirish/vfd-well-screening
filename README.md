@@ -1,64 +1,58 @@
 # VFD Retrofit Screening for Groundwater Wells
 
-Code and anonymised data accompanying the paper *"Computational Screening of Variable Frequency Drive Retrofits Using
-Metered Groundwater Pumping Data and Monte Carlo Analysis"* (ICAIIT 2026, Vol. 15(2), paper 21, round-3 revision).
+Code and anonymised data for the paper *"Computational Screening of Variable Frequency Drive Retrofits Using Metered
+Groundwater Pumping Data and Monte Carlo Analysis"* (ICAIIT 2026, Vol. 15(2), paper 21, round-4 revision, release v1.4.0).
 
-The method estimates the energy saving of variable frequency drive (VFD) retrofits from data that a water utility
-already holds: monthly kWh per well, pump nameplate power and borehole passports.
+Tables 2 and 3 and Figures 1-4 are regenerated from the files in this repository only; no confidential file is needed.
 
-1. **Sequential validation** of the metering table: exact duplicates, names differing only in spacing, nameplate
-   matching (exact, then fuzzy with a unique best candidate ≥ 0.85), ambiguous nameplates, zero consumption, and the
-   physical limit φ = E / (P·T) ≤ 1 (tested also with 1.2).
-2. **Per-well hydraulic parameters** from borehole passports (static and dynamic level, test discharge, pump model),
-   linked through the settlement name; unlinked wells are drawn from the passport population.
-3. **Normalised pump–system model** with a static, a linear drawdown and a Hazen–Williams friction term (exponent 1.852, solved by bisection), and a
-   minimum-specific-energy speed rule that still delivers each month's volume. The friction head is computed per
-   well with Hazen–Williams for the riser (length = pump setting depth from the passport) and the delivery pipe of the
-   typical scheme (25.04 m to a Rozhnovsky steel tower + 28.24 m up to the top inlet, steel DN50 measured, C = 80–130); catalogue efficiency
-   curves ETsV 6-10 (5.5 kW wells) and ETsV 6-16; a well-draw whose implied input power, computed with the catalogue BEP
-   efficiency, exceeds 1.2 × nameplate is left out of the fleet average of that draw; the duty factor is converted to a
-   running-time share with the implied input-to-nameplate ratio.
-4. **Monte Carlo** (2000 draws) and **Sobol first-order and total indices** (Saltelli/Jansen estimators, 1024 base samples, convergence check at 512, bootstrap intervals).
-5. **Daily simulation** of the speed rule as a tank-level controller (30 m³ tank, 1 min step, two settings).
-
-## Files
-
-| File | Purpose |
-|---|---|
-| `data/wells_monthly_2024_anonymised.csv` | Monthly kWh in 2024 and nameplate power of the 33 retained wells (codes W01–W33) |
-| `data/validation_log.json` | Counts of every validation step (names withheld) |
-| `data/model_inputs_linked_wells.csv` | Passport-derived inputs of the 17 linked wells (static/dynamic level, test discharge, pump Qn, Hn, setting depth), by code |
-| `data/passport_pool_equipped.csv` | Same inputs for all equipped passports, from which unlinked wells are drawn (no names) |
-| `src/analysis_r3.py` | Round-3 analysis used for the paper: all tables and Figures 1–4 |
-| `src/figures_r3.py` | Figures 1–4 of the round-3 paper |
-| `src/thresh.py` | Screening limit 1.0 versus 1.2 |
-| `src/analysis_rev.py` | Round-2 analysis: validation, passport linkage, model, Monte Carlo, Sobol, controller simulation |
-| `src/figures_rev.py` | Figures of the revised paper |
-| `src/analysis.py`, `src/numbers.py` | First submitted version (kept for traceability) |
-| `src/parse_audit.py`, `src/parse_ratings.py` | Extraction of the audit tables into CSV |
-
-## Usage
+## Run
 
 ```bash
 pip install -r requirements.txt
-python src/analysis_r3.py <audit_csv_dir> <passports.csv> work          # Tables 1-3, summary.json
-MFR_LIMITS=1 python src/analysis_r3.py <audit_csv_dir> <passports.csv> work_mfr   # manufacturer limits
-python src/thresh.py src/analysis_r3.py <audit_csv_dir> <passports.csv> > work/data/thresh.json
-python src/figures_r3.py work                                            # Figures 1-4
+python code_r4/analysis_r4.py data results 4000 8192     # Monte Carlo, Sobol indices, economics (about half an hour)
+python code_r4/controller_r4.py data results             # seven-day controller simulation of W09
+python code_r4/figures_r4.py data results                # Figures 1-4
 ```
 
-`<audit_csv_dir>` must contain `wells_monthly_2024.csv` (`well, Jan, …, Dec, total`) and `wells_ratings.csv`
-(`no, well, tp_kva, pump_kva`). The passport table is semicolon separated, one row per passport
-(`id; name; hs; hd; Q; s; …; pump; …`).
+For a quick test use `python code_r4/analysis_r4.py data test 200 64`. The random seed is 2026.
 
-## Data availability
+## Files
 
-The anonymised monthly matrix is published here with the permission of the utility. Settlement names, the
-original audit report and the borehole passports are not published; they can be requested from the corresponding
-author and the utility.
+| File | Content |
+|---|---|
+| `code_r4/model_r4.py` | Pump-system model: catalogue pump, borehole, pipe friction, duty point, speed selection |
+| `code_r4/analysis_r4.py` | Fleet and per-well savings, network-fed case, Sobol indices, payback |
+| `code_r4/controller_r4.py` | Tank-level controller with and without the manufacturer's limits |
+| `code_r4/figures_r4.py` | Figures 1-4 |
+| `data/wells_monthly_2024_anonymised.csv` | Monthly kWh in 2024 and nameplate power of the 33 retained wells |
+| `data/model_inputs_linked_wells.csv` | Passport inputs of the linked wells: static and dynamic level (m), test discharge (l/s), setting depth (m) |
+| `data/passport_pool_equipped.csv` | The same inputs for the passport population, without names |
+| `data/pump_curves_catalogue.csv` | Head and efficiency curves of four ETsV 6 pumps, read by eye from the catalogue charts (about 1-2 m and 1 percentage point) |
+| `data/validation_log.json` | Counts of each validation step (Table 1) |
+| `results/` | Output of the run used in the paper |
+
+## Method in short
+
+1. Every well gets one complete catalogue pump whose motor has the recorded rating. For 5.5 kW these are ETsV 6-10-110 and
+   ETsV 6-16-75; which one is installed is unknown and is a sampled input.
+2. The duty point is the intersection of the pump curve and the system curve. A pump is eligible if its duty flow lies between
+   80 % of nominal flow and the end of the published curve and its electrical input is at most 1.2 times the rating.
+3. The speed of lowest specific energy that delivers the monthly volume is chosen, within n >= 0.9 and 80 % of nominal flow
+   (main case) or without these limits (comparison).
+4. The energy, the saving and the number of drives refer to the same wells in every draw.
+
+## Not reproducible from this repository
+
+Table 1 (validation) needs the original audit table with settlement names, which is confidential; `validation_log.json` gives its
+counts. No discharge pressure, flow or drive energy was measured, so the model has not been validated in the field.
+
+## Older files
+
+The current code is in `code_r4/` only.
+`analysis_r3.py`, `figures_r3.py`, `thresh.py`, `analysis_rev.py`, `figures_rev.py`, `analysis.py`, `numbers.py` and the copies in the
+repository root belong to earlier revisions. They are superseded and need confidential inputs. The round-3 controller simulation
+also used a pump-curve coefficient of 0.6 outside the range stated in that version; its results should not be used.
 
 ## License
 
 MIT, see `LICENSE`.
-
-Manufacturer limits for ETsV units on a drive (at least 45 Hz and 80 % of nominal flow) are applied by setting the environment variable `MFR_LIMITS=1` before running `src/analysis_r3.py`; the efficiency curves are the ETsV 6-10 and ETsV 6-16 catalogue curves (Livnynasos).
